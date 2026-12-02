@@ -443,6 +443,9 @@ impl AsModule for MattermostChannelsModule {
 #[modular_agent(
     title = "Listener",
     category = CATEGORY,
+    // One WebSocket connection for the patch: a copy per instance would
+    // receive every event again.
+    always_shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL_ID),
 )]
