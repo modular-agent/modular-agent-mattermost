@@ -101,7 +101,7 @@ Lists channels the bot user belongs to. If `team_id` is not configured, automati
 
 ## Mattermost/Listener
 
-Source module (no inputs). Listens to Mattermost messages in real-time via WebSocket. Starts listening when the workflow starts and outputs messages as they arrive. Automatically reconnects with exponential backoff (1s to 30s) on disconnection. Stops retrying on authentication failure.
+Source module (no inputs). Listens to Mattermost messages in real-time via WebSocket. Starts listening when the workflow starts and outputs messages as they arrive. Automatically reconnects with exponential backoff (1s to 30s) on disconnection. Stops retrying on authentication failure. Listener nodes with the same server URL and token share one WebSocket connection, which closes when the last of them stops.
 
 ### Configuration
 

@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
-#[cfg(feature = "image")]
-use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures_util::StreamExt;
 use im::Vector;
@@ -443,21 +441,13 @@ impl AsModule for MattermostChannelsModule {
 #[modular_agent(
     title = "Listener",
     category = CATEGORY,
-    always_shared,
+    shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL_ID),
 )]
 struct MattermostListenerModule {
     data: ModuleData,
-    shutdown_tx: Option<mpsc::Sender<()>>,
-}
-
-struct ListenerState {
-    client: MattermostClient,
-    ma: ModularAgent,
-    id: String,
-    channel_filter: Option<String>,
-    bot_user_id: String,
+    subscription: Option<Subscription>,
 }
 
 #[async_trait]
@@ -465,12 +455,14 @@ impl AsModule for MattermostListenerModule {
     fn new(ma: ModularAgent, id: String, spec: ModuleSpec) -> Result<Self> {
         Ok(Self {
             data: ModuleData::new(ma, id, spec),
-            shutdown_tx: None,
+            subscription: None,
         })
     }
 
     async fn start(&mut self) -> Result<()> {
-        let client = build_client(self.ma())?;
+        let token = get_token(self.ma())?;
+        let server_url = get_server_url(self.ma())?;
+        let client = get_cached_client(&server_url, &token)?;
 
         let me = client.get_me().await?;
         let bot_user_id = me.id;
@@ -483,83 +475,186 @@ impl AsModule for MattermostListenerModule {
             Some(channel_filter)
         };
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-        self.shutdown_tx = Some(shutdown_tx);
-
-        let state = ListenerState {
-            client,
-            ma: self.ma().clone(),
-            id: self.id().to_string(),
-            channel_filter,
-            bot_user_id,
-        };
-
-        tokio::spawn(async move {
-            let mut backoff_ms: u64 = 1000;
-            const MAX_BACKOFF_MS: u64 = 30_000;
-
-            loop {
-                match state.client.connect_websocket().await {
-                    Ok(mut read) => {
-                        backoff_ms = 1000; // Reset on successful connect
-
-                        loop {
-                            tokio::select! {
-                                msg = read.next() => {
-                                    match msg {
-                                        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                            handle_ws_message(&state, &text).await;
-                                        }
-                                        Some(Ok(_)) => {} // Ignore non-text messages
-                                        Some(Err(e)) => {
-                                            error!("WebSocket error: {}", e);
-                                            break; // Reconnect
-                                        }
-                                        None => {
-                                            error!("WebSocket stream ended");
-                                            break; // Reconnect
-                                        }
-                                    }
-                                }
-                                _ = shutdown_rx.recv() => {
-                                    return; // Clean shutdown
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let err_msg = e.to_string();
-                        // Stop retrying on auth failures
-                        if err_msg.contains("authentication failed") || err_msg.contains("HTTP 401")
-                        {
-                            error!("WebSocket auth failed, stopping listener: {}", e);
-                            return;
-                        }
-                        error!("WebSocket connection failed: {}", e);
-                    }
-                }
-
-                // Exponential backoff before reconnect
-                tokio::select! {
-                    _ = tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)) => {}
-                    _ = shutdown_rx.recv() => { return; }
-                }
-                backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
-            }
-        });
+        self.subscription = Some(subscribe(
+            Hub::new(format!("{}\0{}", server_url, token), client, bot_user_id),
+            self.id().to_string(),
+            Subscriber {
+                ma: self.ma().clone(),
+                channel_filter,
+            },
+            |hub, shutdown_rx| {
+                tokio::spawn(run_connection(hub, shutdown_rx));
+            },
+        ));
 
         Ok(())
     }
 
     async fn stop(&mut self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(()).await;
-        }
+        self.subscription = None;
         Ok(())
     }
 }
 
-async fn handle_ws_message(state: &ListenerState, text: &str) {
+// ---------------------------------------------------------------------------
+// Listener connections (keyed by server_url + token)
+// ---------------------------------------------------------------------------
+
+struct Subscriber {
+    ma: ModularAgent,
+    channel_filter: Option<String>,
+}
+
+/// One WebSocket connection and the Listener nodes it feeds, keyed by module id.
+struct Hub {
+    key: String,
+    client: MattermostClient,
+    bot_user_id: String,
+    subscribers: Mutex<BTreeMap<String, Subscriber>>,
+}
+
+impl Hub {
+    fn new(key: String, client: MattermostClient, bot_user_id: String) -> Self {
+        Self {
+            key,
+            client,
+            bot_user_id,
+            subscribers: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+struct HubEntry {
+    hub: Arc<Hub>,
+    // Nothing is sent on it: dropping it with the entry ends the connection task.
+    _shutdown_tx: mpsc::Sender<()>,
+}
+
+static HUB_MAP: OnceLock<Mutex<BTreeMap<String, HubEntry>>> = OnceLock::new();
+
+fn get_hub_map() -> &'static Mutex<BTreeMap<String, HubEntry>> {
+    HUB_MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// A Listener node's place on a hub. Dropping it leaves the hub, which closes
+/// the connection once no node is left.
+struct Subscription {
+    hub: Arc<Hub>,
+    module_id: String,
+}
+
+/// Puts a node on the hub registered under `hub.key`. `hub` itself is used, and
+/// `connect` called, only when no hub is registered under that key yet.
+fn subscribe(
+    hub: Hub,
+    module_id: String,
+    subscriber: Subscriber,
+    connect: impl FnOnce(Arc<Hub>, mpsc::Receiver<()>),
+) -> Subscription {
+    let mut map = get_hub_map().lock().unwrap();
+    let entry = map.entry(hub.key.clone()).or_insert_with(|| {
+        let hub = Arc::new(hub);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        connect(hub.clone(), shutdown_rx);
+        HubEntry {
+            hub,
+            _shutdown_tx: shutdown_tx,
+        }
+    });
+    let hub = entry.hub.clone();
+    hub.subscribers
+        .lock()
+        .unwrap()
+        .insert(module_id.clone(), subscriber);
+    Subscription { hub, module_id }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Taken before the subscribers lock, as in `subscribe`, so that a node
+        // cannot join the hub between its last node leaving and its removal.
+        let mut map = get_hub_map().lock().unwrap();
+        let mut subscribers = self.hub.subscribers.lock().unwrap();
+        subscribers.remove(&self.module_id);
+        if subscribers.is_empty() {
+            remove_hub(&mut map, &self.hub);
+        }
+    }
+}
+
+/// Removes `hub` from the map, unless another hub has taken its key since.
+fn remove_hub(map: &mut BTreeMap<String, HubEntry>, hub: &Arc<Hub>) {
+    if map
+        .get(&hub.key)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.hub, hub))
+    {
+        map.remove(&hub.key);
+    }
+}
+
+async fn run_connection(hub: Arc<Hub>, mut shutdown_rx: mpsc::Receiver<()>) {
+    listen(&hub, &mut shutdown_rx).await;
+
+    // The loop also ends by itself, on an auth failure. The hub then leaves the
+    // map so that the next Listener to start opens a connection of its own
+    // instead of joining a dead one.
+    remove_hub(&mut get_hub_map().lock().unwrap(), &hub);
+}
+
+async fn listen(hub: &Hub, shutdown_rx: &mut mpsc::Receiver<()>) {
+    let mut backoff_ms: u64 = 1000;
+    const MAX_BACKOFF_MS: u64 = 30_000;
+
+    loop {
+        match hub.client.connect_websocket().await {
+            Ok(mut read) => {
+                backoff_ms = 1000; // Reset on successful connect
+
+                loop {
+                    tokio::select! {
+                        msg = read.next() => {
+                            match msg {
+                                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                                    handle_ws_message(hub, &text).await;
+                                }
+                                Some(Ok(_)) => {} // Ignore non-text messages
+                                Some(Err(e)) => {
+                                    error!("WebSocket error: {}", e);
+                                    break; // Reconnect
+                                }
+                                None => {
+                                    error!("WebSocket stream ended");
+                                    break; // Reconnect
+                                }
+                            }
+                        }
+                        _ = shutdown_rx.recv() => {
+                            return; // Clean shutdown
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                // Stop retrying on auth failures
+                if err_msg.contains("authentication failed") || err_msg.contains("HTTP 401") {
+                    error!("WebSocket auth failed, stopping listener: {}", e);
+                    return;
+                }
+                error!("WebSocket connection failed: {}", e);
+            }
+        }
+
+        // Exponential backoff before reconnect
+        tokio::select! {
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)) => {}
+            _ = shutdown_rx.recv() => { return; }
+        }
+        backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+    }
+}
+
+async fn handle_ws_message(hub: &Hub, text: &str) {
     let Ok(event) = serde_json::from_str::<WsEvent>(text) else {
         return;
     };
@@ -583,35 +678,49 @@ async fn handle_ws_message(state: &ListenerState, text: &str) {
     };
 
     // Skip bot's own messages
-    if post.user_id == state.bot_user_id {
+    if post.user_id == hub.bot_user_id {
         return;
     }
 
-    // Apply channel filter
-    if let Some(ref filter) = state.channel_filter
-        && post.channel_id != *filter
-    {
+    // Apply each node's channel filter
+    let targets: Vec<(String, ModularAgent)> = hub
+        .subscribers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, subscriber)| {
+            subscriber
+                .channel_filter
+                .as_ref()
+                .is_none_or(|filter| post.channel_id == *filter)
+        })
+        .map(|(module_id, subscriber)| (module_id.clone(), subscriber.ma.clone()))
+        .collect();
+    if targets.is_empty() {
         return;
     }
 
     // Download image if present
     #[cfg(feature = "image")]
-    let image = download_first_image_sync(&state.client, &post);
+    let image = download_first_image_sync(&hub.client, &post);
     #[cfg(not(feature = "image"))]
     let image: Option<PhotonImage> = None;
 
-    if let Some(output) = post_to_listener_output(&post, image)
-        && let Err(e) = state
-            .ma
+    let Some(output) = post_to_listener_output(&post, image) else {
+        return;
+    };
+    for (module_id, ma) in targets {
+        if let Err(e) = ma
             .send_module_out(
-                state.id.clone(),
+                module_id,
                 ModuleContext::new(),
                 PORT_VALUE.to_string(),
-                output,
+                output.clone(),
             )
             .await
-    {
-        error!("Failed to output message: {}", e);
+        {
+            error!("Failed to output message: {}", e);
+        }
     }
 }
 
@@ -766,5 +875,98 @@ fn value_to_message(value: &Value) -> Result<Message> {
         _ => Err(Error::InvalidValue(
             "Expected string, message, or object for Mattermost message".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use super::*;
+
+    // The hub map is process-wide and tests run in parallel: each test uses a
+    // key of its own.
+    fn hub(key: &str) -> Hub {
+        let client = MattermostClient::new("http://localhost", "token").unwrap();
+        Hub::new(key.to_string(), client, "bot".to_string())
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            ma: ModularAgent::new(),
+            channel_filter: None,
+        }
+    }
+
+    #[test]
+    fn nodes_with_the_same_key_share_one_connection() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("share"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("share"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        assert_eq!(opened.len(), 1);
+        assert!(Arc::ptr_eq(&a.hub, &b.hub));
+        assert_eq!(a.hub.subscribers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nodes_with_different_keys_get_their_own_connection() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("own-1"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("own-2"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        assert_eq!(opened.len(), 2);
+        assert!(!Arc::ptr_eq(&a.hub, &b.hub));
+    }
+
+    #[test]
+    fn the_connection_closes_when_the_last_node_leaves() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("close"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        let b = subscribe(hub("close"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+
+        drop(a);
+        assert_eq!(opened[0].try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(b.hub.subscribers.lock().unwrap().len(), 1);
+
+        drop(b);
+        assert_eq!(opened[0].try_recv(), Err(TryRecvError::Disconnected));
+
+        let _c = subscribe(hub("close"), "c".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        assert_eq!(opened.len(), 2);
+    }
+
+    #[test]
+    fn a_connection_that_ended_is_not_joined() {
+        let mut opened = Vec::new();
+        let a = subscribe(hub("ended"), "a".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        // What `run_connection` does when its loop ends.
+        remove_hub(&mut get_hub_map().lock().unwrap(), &a.hub);
+
+        let b = subscribe(hub("ended"), "b".into(), subscriber(), |_, rx| {
+            opened.push(rx)
+        });
+        assert_eq!(opened.len(), 2);
+        assert!(!Arc::ptr_eq(&a.hub, &b.hub));
+
+        // Leaving the ended hub must not close the one that replaced it.
+        drop(a);
+        assert_eq!(opened[1].try_recv(), Err(TryRecvError::Empty));
     }
 }
