@@ -508,7 +508,7 @@ impl AsModule for MattermostListenerModule {
                                 msg = read.next() => {
                                     match msg {
                                         Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                                            handle_ws_message(&state, &text);
+                                            handle_ws_message(&state, &text).await;
                                         }
                                         Some(Ok(_)) => {} // Ignore non-text messages
                                         Some(Err(e)) => {
@@ -559,7 +559,7 @@ impl AsModule for MattermostListenerModule {
     }
 }
 
-fn handle_ws_message(state: &ListenerState, text: &str) {
+async fn handle_ws_message(state: &ListenerState, text: &str) {
     let Ok(event) = serde_json::from_str::<WsEvent>(text) else {
         return;
     };
@@ -601,12 +601,15 @@ fn handle_ws_message(state: &ListenerState, text: &str) {
     let image: Option<PhotonImage> = None;
 
     if let Some(output) = post_to_listener_output(&post, image)
-        && let Err(e) = state.ma.try_send_module_out(
-            state.id.clone(),
-            ModuleContext::new(),
-            PORT_VALUE.to_string(),
-            output,
-        )
+        && let Err(e) = state
+            .ma
+            .send_module_out(
+                state.id.clone(),
+                ModuleContext::new(),
+                PORT_VALUE.to_string(),
+                output,
+            )
+            .await
     {
         error!("Failed to output message: {}", e);
     }
