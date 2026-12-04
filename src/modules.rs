@@ -430,7 +430,10 @@ impl AsModule for MattermostChannelsModule {
 /// Automatically reconnects with exponential backoff on disconnection.
 ///
 /// # Ports
-/// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `root_id`
+/// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`.
+///   `thread` names the thread the post belongs to and is always present: `root_id`
+///   for a reply, `post_id` for a post outside a thread. Use it as the `key` of an
+///   Enter Instance to run each thread as an instance of its own
 ///
 /// # Configuration
 /// - `channel_id`: Optional channel filter. If empty, listens to all channels.
@@ -774,6 +777,7 @@ fn post_to_listener_output(
     } else {
         Some(post.root_id.clone())
     };
+    let thread = root_id.clone().unwrap_or_else(|| post_id.clone());
     let user = post.user_id.clone();
 
     #[cfg(feature = "image")]
@@ -786,6 +790,7 @@ fn post_to_listener_output(
         obj.insert("user".into(), Value::string(user));
         obj.insert("channel".into(), Value::string(channel));
         obj.insert("post_id".into(), Value::string(post_id));
+        obj.insert("thread".into(), Value::string(thread));
         if let Some(root_id) = root_id {
             obj.insert("root_id".into(), Value::string(root_id));
         }
@@ -801,6 +806,7 @@ fn post_to_listener_output(
         obj.insert("user".into(), Value::string(user));
         obj.insert("channel".into(), Value::string(channel));
         obj.insert("post_id".into(), Value::string(post_id));
+        obj.insert("thread".into(), Value::string(thread));
         if let Some(root_id) = root_id {
             obj.insert("root_id".into(), Value::string(root_id));
         }
@@ -968,5 +974,28 @@ mod tests {
         // Leaving the ended hub must not close the one that replaced it.
         drop(a);
         assert_eq!(opened[1].try_recv(), Err(TryRecvError::Empty));
+    }
+
+    fn thread_of(id: &str, root_id: &str) -> Option<String> {
+        let post = MattermostPost {
+            id: id.to_string(),
+            message: "hi".to_string(),
+            user_id: "user".to_string(),
+            channel_id: "channel".to_string(),
+            root_id: root_id.to_string(),
+            create_at: 0,
+            file_ids: Vec::new(),
+            metadata: None,
+        };
+        let Some(Value::Object(obj)) = post_to_listener_output(&post, None) else {
+            return None;
+        };
+        obj.get("thread").and_then(|v| v.as_str()).map(String::from)
+    }
+
+    #[test]
+    fn thread_is_the_root_of_a_reply_and_the_post_itself_otherwise() {
+        assert_eq!(thread_of("reply", "root").as_deref(), Some("root"));
+        assert_eq!(thread_of("root", "").as_deref(), Some("root"));
     }
 }

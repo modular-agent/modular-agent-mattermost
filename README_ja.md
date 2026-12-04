@@ -111,7 +111,17 @@ Mattermost の投稿 ID は時系列ソートに使えないため、`create_at`
 
 ### ポート
 
-- **出力**: `value` — `message`（Message）、`user`、`channel`、`post_id`、`root_id` を含むオブジェクト
+- **出力**: `value` — `message`（Message）、`user`、`channel`、`post_id`、`thread`、`root_id` を含むオブジェクト
+
+`thread` は投稿が属するスレッドを表し、常に入ります。返信では `root_id`、スレッド外の投稿では `post_id` です。
+
+### スレッドごとのインスタンス
+
+スレッドごとに履歴を分けるには、履歴を持つモジュールを、`key` を `thread` にした Enter Instance と Exit Instance の間に置きます。
+
+```
+Listener → Enter Instance (key: thread) → … → Exit Instance → Post
+```
 
 ## Mattermost/ToMessage
 
