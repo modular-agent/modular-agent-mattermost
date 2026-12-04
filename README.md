@@ -111,7 +111,17 @@ Source module (no inputs). Listens to Mattermost messages in real-time via WebSo
 
 ### Ports
 
-- **Output**: `value` — Object containing `message` (Message), `user`, `channel`, `post_id`, `root_id`
+- **Output**: `value` — Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`
+
+`thread` names the thread the post belongs to and is always present: `root_id` for a reply, `post_id` for a post outside a thread.
+
+### One Instance per Thread
+
+To keep a separate history for each thread, put the modules that hold it between an Enter Instance with `key` set to `thread` and an Exit Instance:
+
+```
+Listener → Enter Instance (key: thread) → … → Exit Instance → Post
+```
 
 ## Mattermost/ToMessage
 
