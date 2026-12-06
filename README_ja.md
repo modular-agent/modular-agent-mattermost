@@ -136,7 +136,7 @@ Mattermost のメッセージオブジェクトを LLM モジュール向けの 
 
 - REST API v4 は `reqwest` で直接実装（サードパーティの Mattermost SDK は不使用）
 - リアルタイムイベントは `tokio-tungstenite` による WebSocket 接続
-- `MattermostClient` は `(server_url, token)` ペアごとに `OnceLock<Mutex<BTreeMap>>` でキャッシュ
+- `MattermostClient` は `(server_url, token)` ペアごとに core のリソースとして共有（Listener の WebSocket 接続も同じ）
 
 ## 主要な依存クレート
 
