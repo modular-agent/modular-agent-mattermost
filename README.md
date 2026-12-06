@@ -136,7 +136,7 @@ Converts Mattermost message objects into Value::Message format suitable for LLM 
 
 - REST API v4 via `reqwest` (no third-party Mattermost SDK)
 - WebSocket via `tokio-tungstenite` for real-time events
-- `MattermostClient` is cached per `(server_url, token)` pair using `OnceLock<Mutex<BTreeMap>>`
+- `MattermostClient` is shared per `(server_url, token)` pair through core's resources, and so is the Listener's WebSocket connection
 
 ## Key Dependencies
 
