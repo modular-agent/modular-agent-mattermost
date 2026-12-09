@@ -117,10 +117,10 @@ Source module (no inputs). Listens to Mattermost messages in real-time via WebSo
 
 ### One Instance per Thread
 
-To keep a separate history for each thread, put the modules that hold it between an Enter Instance with `key` set to `thread` and an Exit Instance:
+To keep a separate history for each thread, put the modules that hold it in a frame with `key` set to `thread`, and connect the Listener to them from outside the frame:
 
 ```
-Listener → Enter Instance (key: thread) → … → Exit Instance → Post
+Listener → [ Frame (key: thread): … ] → Post
 ```
 
 ## Mattermost/ToMessage

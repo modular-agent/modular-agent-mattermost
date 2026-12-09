@@ -425,8 +425,8 @@ impl AsModule for MattermostChannelsModule {
 /// # Ports
 /// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`.
 ///   `thread` names the thread the post belongs to and is always present: `root_id`
-///   for a reply, `post_id` for a post outside a thread. Use it as the `key` of an
-///   Enter Instance to run each thread as an instance of its own
+///   for a reply, `post_id` for a post outside a thread. Use it as the `key` of a
+///   frame to run each thread as an instance of its own
 ///
 /// # Configuration
 /// - `channel_id`: Optional channel filter. If empty, listens to all channels.
