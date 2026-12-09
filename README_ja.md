@@ -117,10 +117,10 @@ Mattermost の投稿 ID は時系列ソートに使えないため、`create_at`
 
 ### スレッドごとのインスタンス
 
-スレッドごとに履歴を分けるには、履歴を持つモジュールを、`key` を `thread` にした Enter Instance と Exit Instance の間に置きます。
+スレッドごとに履歴を分けるには、履歴を持つモジュールを、`key` を `thread` にした枠の中に置き、Listener を枠の外からつなぎます。
 
 ```
-Listener → Enter Instance (key: thread) → … → Exit Instance → Post
+Listener → [ Frame (key: thread): … ] → Post
 ```
 
 ## Mattermost/ToMessage
