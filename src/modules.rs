@@ -85,16 +85,21 @@ async fn build_client(ma: &ModularAgent) -> Result<Resource<MattermostClient>> {
 
 /// Module for posting messages to Mattermost channels.
 ///
-/// Sends text messages, threaded replies, and images to a specified channel.
+/// Sends text messages, threaded replies, and images. An object names where the post
+/// goes, with the same keys the Listener emits: replace `message` in a Listener value
+/// with the reply and the reply goes to the post's channel and thread.
 /// Markdown is passed through as-is since Mattermost supports standard Markdown natively.
 /// Messages that are empty after formatting, and partial streaming responses,
 /// are skipped without posting.
 ///
 /// # Ports
-/// - Input `message`: String, Message, object with `text`/`root_id` fields, array, or image
+/// - Input `message`: String, Message, array, image, or an object with
+///   - `message`: what to post (String, Message, or image)
+///   - `channel`: channel ID; the `channel_id` config when absent
+///   - `thread`: ID of the thread's root post, to reply in the thread
 ///
 /// # Configuration
-/// - `channel_id`: The Mattermost channel ID to post to
+/// - `channel_id`: The channel ID to post to when the input names none
 /// - `show_tool_calls`: Render tool calls in messages as "Tool Call: <name>" lines
 ///
 /// # Global Configuration
@@ -127,14 +132,21 @@ impl AsModule for MattermostPostModule {
 
     async fn process(&mut self, _ctx: ModuleContext, _port: String, value: Value) -> Result<()> {
         let config = self.configs()?;
-        let channel_id = config.get_string(CONFIG_CHANNEL_ID)?;
+        let outgoing = Outgoing::from_value(&value);
+        let channel_id = match outgoing.channel {
+            Some(channel) => channel,
+            None => config.get_string(CONFIG_CHANNEL_ID)?,
+        };
         if channel_id.is_empty() {
             return Err(Error::InvalidValue("Channel ID not configured".to_string()));
         }
         let show_tool_calls = config.get_bool_or_default(CONFIG_SHOW_TOOL_CALLS);
 
+        let Some(body) = outgoing.body else {
+            return Ok(());
+        };
         // Skip partial streaming responses
-        if let Some(msg) = value.as_message()
+        if let Some(msg) = body.as_message()
             && msg.streaming
         {
             return Ok(());
@@ -144,21 +156,28 @@ impl AsModule for MattermostPostModule {
 
         // Handle image upload
         #[cfg(feature = "image")]
-        if let Some(image) = value.as_image() {
-            return upload_image_and_post(&client, image, &channel_id, None, None).await;
+        if let Some(image) = body.as_image() {
+            return upload_image_and_post(&client, image, &channel_id, None, outgoing.thread).await;
         }
 
         // Handle Message with image
         #[cfg(feature = "image")]
-        if let Some(msg) = value.as_message()
+        if let Some(msg) = body.as_message()
             && let Some(ref image) = msg.image
         {
             let text = format_message(msg, show_tool_calls);
             let message_text = if text.is_empty() { None } else { Some(text) };
-            return upload_image_and_post(&client, image, &channel_id, message_text, None).await;
+            return upload_image_and_post(
+                &client,
+                image,
+                &channel_id,
+                message_text,
+                outgoing.thread,
+            )
+            .await;
         }
 
-        let (text, root_id) = extract_message_content(&value, show_tool_calls)?;
+        let text = body_text(body, show_tool_calls);
         if text.is_empty() {
             return Ok(());
         }
@@ -166,7 +185,7 @@ impl AsModule for MattermostPostModule {
         let request = CreatePostRequest {
             channel_id,
             message: text,
-            root_id,
+            root_id: outgoing.thread,
             file_ids: vec![],
         };
 
@@ -221,26 +240,41 @@ fn format_message(msg: &Message, show_tool_calls: bool) -> String {
     parts.join("\n\n")
 }
 
-fn extract_message_content(
-    value: &Value,
-    show_tool_calls: bool,
-) -> Result<(String, Option<String>)> {
-    match value {
-        Value::String(s) => Ok((s.to_string(), None)),
-        Value::Message(msg) => Ok((format_message(msg, show_tool_calls), None)),
-        Value::Object(obj) => {
-            let text = obj
-                .get("text")
+/// What an input value asks Post to post, and where.
+struct Outgoing<'a> {
+    /// `None` for an object without `message`: nothing to post.
+    body: Option<&'a Value>,
+    channel: Option<String>,
+    thread: Option<String>,
+}
+
+impl<'a> Outgoing<'a> {
+    fn from_value(value: &'a Value) -> Self {
+        let Value::Object(obj) = value else {
+            return Self {
+                body: Some(value),
+                channel: None,
+                thread: None,
+            };
+        };
+        let id = |key: &str| {
+            obj.get(key)
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            // Extract root_id for threaded replies
-            let root_id = obj
-                .get("root_id")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            Ok((text, root_id))
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        Self {
+            body: obj.get("message"),
+            channel: id("channel"),
+            thread: id("thread"),
         }
+    }
+}
+
+fn body_text(value: &Value, show_tool_calls: bool) -> String {
+    match value {
+        Value::String(s) => s.to_string(),
+        Value::Message(msg) => format_message(msg, show_tool_calls),
         Value::Array(arr) => {
             let texts: Vec<String> = arr
                 .iter()
@@ -253,11 +287,11 @@ fn extract_message_content(
                 })
                 .filter(|s| !s.is_empty())
                 .collect();
-            Ok((texts.join("\n"), None))
+            texts.join("\n")
         }
         _ => {
             let json = serde_json::to_string_pretty(&value.to_json()).unwrap_or_default();
-            Ok((format!("```\n{}\n```", json), None))
+            format!("```\n{}\n```", json)
         }
     }
 }
@@ -426,7 +460,9 @@ impl AsModule for MattermostChannelsModule {
 /// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`.
 ///   `thread` names the thread the post belongs to and is always present: `root_id`
 ///   for a reply, `post_id` for a post outside a thread. Use it as the `key` of a
-///   frame to run each thread as an instance of its own
+///   frame to run each thread as an instance of its own. Post reads `message`,
+///   `channel` and `thread` from an object, so the value with `message` replaced by
+///   the reply goes back to the same channel and thread
 ///
 /// # Configuration
 /// - `channel_id`: Optional channel filter. If empty, listens to all channels.
@@ -875,6 +911,8 @@ fn value_to_message(value: &Value) -> Result<Message> {
 mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
+    use modular_agent_core::{ContentBlock, MessageContent};
+
     use super::*;
 
     type Opened = Mutex<Vec<mpsc::Receiver<()>>>;
@@ -993,5 +1031,63 @@ mod tests {
     fn thread_is_the_root_of_a_reply_and_the_post_itself_otherwise() {
         assert_eq!(thread_of("reply", "root").as_deref(), Some("root"));
         assert_eq!(thread_of("root", "").as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn a_listener_value_with_the_reply_in_message_goes_back_to_its_thread() {
+        let post = MattermostPost {
+            id: "reply".to_string(),
+            message: "hi".to_string(),
+            user_id: "user".to_string(),
+            channel_id: "channel".to_string(),
+            root_id: "root".to_string(),
+            create_at: 0,
+            file_ids: Vec::new(),
+            metadata: None,
+        };
+        let Some(Value::Object(mut obj)) = post_to_listener_output(&post, None) else {
+            panic!("the Listener emits an object");
+        };
+        let mut reply = Message::assistant(String::new());
+        reply.content = MessageContent::Blocks(vec![
+            ContentBlock::Thinking {
+                thinking: "pondering".to_string(),
+                signature: None,
+                redacted: false,
+            },
+            ContentBlock::Text {
+                text: "answer".to_string(),
+            },
+        ]);
+        obj.insert("message".into(), Value::message(reply));
+        let value = Value::Object(obj);
+
+        let outgoing = Outgoing::from_value(&value);
+        assert_eq!(outgoing.channel.as_deref(), Some("channel"));
+        assert_eq!(outgoing.thread.as_deref(), Some("root"));
+        let body = outgoing.body.expect("the object has a message");
+        assert_eq!(body_text(body, false), "answer");
+    }
+
+    #[test]
+    fn a_value_other_than_an_object_is_the_body_and_names_no_place() {
+        let value = Value::string("hello");
+        let outgoing = Outgoing::from_value(&value);
+        assert_eq!(
+            outgoing.body.map(|body| body_text(body, false)).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(outgoing.channel, None);
+        assert_eq!(outgoing.thread, None);
+    }
+
+    #[test]
+    fn an_object_without_message_has_nothing_to_post() {
+        let value = Value::from_json(serde_json::json!({"channel": "c", "thread": ""}))
+            .expect("plain JSON converts");
+        let outgoing = Outgoing::from_value(&value);
+        assert!(outgoing.body.is_none());
+        assert_eq!(outgoing.channel.as_deref(), Some("c"));
+        assert_eq!(outgoing.thread, None);
     }
 }

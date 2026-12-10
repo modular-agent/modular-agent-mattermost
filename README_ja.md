@@ -48,20 +48,26 @@ Mattermost チャンネルにメッセージを送信します。Mattermost は�
 
 | 設定 | 型 | デフォルト | 説明 |
 | ---- | -- | ---------- | ---- |
-| `channel_id` | string | "" | 送信先の Mattermost チャンネル ID |
+| `channel_id` | string | "" | 入力が送信先を指定しないときの Mattermost チャンネル ID |
 | `show_tool_calls` | boolean | false | メッセージ内のツール呼び出しを「Tool Call: \<name\>」行として表示 |
 
 ### ポート
 
-- **入力**: `message` — String、Message、`text`/`root_id` フィールドを持つオブジェクト、配列、または画像（Value::Image）
+- **入力**: `message` — String、Message、配列、画像（Value::Image）、または `message`/`channel`/`thread` フィールドを持つオブジェクト
 
 ### 画像アップロード
 
 画像（Value::Image）または画像が添付された Message を受信すると、PNG ファイルとしてアップロードし投稿に添付します。`image` feature flag（デフォルトで有効）が必要です。
 
-### スレッド返信
+### チャンネルとスレッド
 
-- 入力オブジェクトの `root_id` でスレッド返信先の親投稿 ID を指定します
+入力オブジェクトは、Listener の出力と同じキーで送信先を指定します。
+
+- `message` — 投稿する内容。String、Message（画像付きを含む）、または画像
+- `channel` — チャンネル ID。無ければ設定の `channel_id`
+- `thread` — スレッドの親投稿の ID。指定するとスレッドに返信します
+
+そのため、Listener の値の `message` を応答に差し替えて渡すと、元のチャンネルとスレッドに返ります。組み立てるには、応答と Listener の値の `thread`・`channel` を ZipToObject（`n`: 3、キーは `message`・`thread`・`channel`）でまとめます。
 
 ## Mattermost/History
 
