@@ -48,20 +48,26 @@ Posts messages to Mattermost channels. Markdown is passed through as-is since Ma
 
 | Config | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
-| `channel_id` | string | "" | The Mattermost channel ID to post to |
+| `channel_id` | string | "" | The Mattermost channel ID to post to when the input names none |
 | `show_tool_calls` | boolean | false | Render tool calls in messages as "Tool Call: \<name\>" lines |
 
 ### Ports
 
-- **Input**: `message` — String, Message, object with `text`/`root_id` fields, array, or image (Value::Image)
+- **Input**: `message` — String, Message, array, image (Value::Image), or an object with `message`/`channel`/`thread` fields
 
 ### Image Upload
 
 When an image (Value::Image) or a Message with an attached image is received, the image is uploaded as a PNG file and attached to the post. Requires the `image` feature flag (enabled by default).
 
-### Thread Replies
+### Channel and Thread
 
-- Input objects accept `root_id` to specify the parent post ID for threaded replies
+An input object names where the post goes, with the keys the Listener emits:
+
+- `message` — what to post: String, Message (with an image or not), or image
+- `channel` — the channel ID; the `channel_id` config when absent
+- `thread` — the ID of the thread's root post, to reply in the thread
+
+A Listener value with `message` replaced by the reply therefore goes back to the channel and thread it came from. To build one, zip the reply with the Listener value's `thread` and `channel` in a ZipToObject (`n`: 3, keys `message`, `thread`, `channel`).
 
 ## Mattermost/History
 
