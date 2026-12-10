@@ -109,17 +109,22 @@ Lists channels the bot user belongs to. If `team_id` is not configured, automati
 
 Source module (no inputs). Listens to Mattermost messages in real-time via WebSocket. Starts listening when the workflow starts and outputs messages as they arrive. Automatically reconnects with exponential backoff (1s to 30s) on disconnection. Stops retrying on authentication failure. Listener nodes with the same server URL and token share one WebSocket connection, which closes when the last of them stops.
 
+By default the Listener outputs only the posts addressed to the bot: those that mention it and direct messages. A post in a thread the bot was mentioned in is not addressed to it unless it mentions the bot again. Turn on `all` to output every post.
+
 ### Configuration
 
 | Config | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `channel_id` | string | "" | Optional channel filter. If empty, listens to all channels |
+| `all` | boolean | false | Output every post, not only those addressed to the bot |
 
 ### Ports
 
-- **Output**: `value` — Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`
+- **Output**: `value` — Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`, `mentioned`, `direct`
 
 `thread` names the thread the post belongs to and is always present: `root_id` for a reply, `post_id` for a post outside a thread.
+
+`mentioned` is true when the post mentions the bot by its username; `@all`, `@channel` and `@here` do not count. `direct` is true for a direct message with the bot.
 
 ### One Instance per Thread
 
