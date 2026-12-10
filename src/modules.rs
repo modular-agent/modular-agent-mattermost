@@ -25,6 +25,7 @@ static PORT_VALUE: &str = "value";
 static PORT_VALUES: &str = "values";
 static PORT_CHANNELS: &str = "channels";
 
+static CONFIG_ALL: &str = "all";
 static CONFIG_CHANNEL_ID: &str = "channel_id";
 static CONFIG_TEAM_ID: &str = "team_id";
 static CONFIG_LIMIT: &str = "limit";
@@ -455,9 +456,15 @@ impl AsModule for MattermostChannelsModule {
 ///
 /// Connects to the Mattermost WebSocket API and outputs messages as they arrive.
 /// Automatically reconnects with exponential backoff on disconnection.
+/// By default it outputs only the posts addressed to the bot: those that mention
+/// it and direct messages. A post in a thread the bot was mentioned in is not
+/// addressed to it unless it mentions the bot again.
 ///
 /// # Ports
-/// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`.
+/// - Output `value`: Object containing `message` (Message), `user`, `channel`, `post_id`, `thread`, `root_id`,
+///   `mentioned`, `direct`.
+///   `mentioned` is true when the post mentions the bot by its username; `@all`,
+///   `@channel` and `@here` do not count. `direct` is true for a direct message with the bot.
 ///   `thread` names the thread the post belongs to and is always present: `root_id`
 ///   for a reply, `post_id` for a post outside a thread. Use it as the `key` of a
 ///   frame to run each thread as an instance of its own. Post reads `message`,
@@ -466,6 +473,7 @@ impl AsModule for MattermostChannelsModule {
 ///
 /// # Configuration
 /// - `channel_id`: Optional channel filter. If empty, listens to all channels.
+/// - `all`: Output every post, not only those addressed to the bot
 ///
 /// # Global Configuration
 /// - `mattermost_token`: Bot token or personal access token
@@ -476,6 +484,7 @@ impl AsModule for MattermostChannelsModule {
     shared,
     outputs = [PORT_VALUE],
     string_config(name = CONFIG_CHANNEL_ID),
+    boolean_config(name = CONFIG_ALL, title = "All Messages"),
 )]
 struct MattermostListenerModule {
     data: ModuleData,
@@ -502,6 +511,7 @@ impl AsModule for MattermostListenerModule {
         } else {
             Some(channel_filter)
         };
+        let all = config.get_bool_or_default(CONFIG_ALL);
 
         let ma = self.ma();
         let subscription = subscribe(
@@ -511,11 +521,12 @@ impl AsModule for MattermostListenerModule {
             Subscriber {
                 ma: ma.clone(),
                 channel_filter,
+                all,
             },
             || async {
                 let client = build_client(ma).await?;
-                let bot_user_id = client.get_me().await?.id;
-                let hub = Arc::new(Hub::new(client, bot_user_id));
+                let me = client.get_me().await?;
+                let hub = Arc::new(Hub::new(client, me.id, me.username));
                 let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
                 tokio::spawn(run_connection(hub.clone(), shutdown_rx));
                 Ok(HubEntry {
@@ -543,22 +554,76 @@ impl AsModule for MattermostListenerModule {
 struct Subscriber {
     ma: ModularAgent,
     channel_filter: Option<String>,
+    all: bool,
+}
+
+impl Subscriber {
+    fn wants(&self, channel_id: &str, addressed: Addressed) -> bool {
+        let in_channel = self
+            .channel_filter
+            .as_ref()
+            .is_none_or(|filter| channel_id == filter);
+        in_channel && (self.all || addressed.any())
+    }
+}
+
+/// Whether a post is addressed to the bot.
+#[derive(Clone, Copy, Default)]
+struct Addressed {
+    mentioned: bool,
+    direct: bool,
+}
+
+impl Addressed {
+    /// `channel_type` is the `posted` event's: `D` for a direct message.
+    fn of(post: &MattermostPost, channel_type: Option<&str>, bot_username: &str) -> Self {
+        Self {
+            mentioned: mentions_username(&post.message, bot_username),
+            direct: channel_type == Some("D"),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.mentioned || self.direct
+    }
+}
+
+/// Whether `text` holds `@username` as a mention of its own: not the start of a
+/// longer username, nor the end of an email address. Mattermost ignores trailing
+/// dots after a mention, as at the end of a sentence.
+fn mentions_username(text: &str, username: &str) -> bool {
+    fn is_username_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')
+    }
+    let text = text.to_lowercase();
+    let needle = format!("@{}", username.to_lowercase());
+    text.match_indices(&needle).any(|(i, _)| {
+        let starts = text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_username_char(c));
+        let rest = text[i + needle.len()..].trim_start_matches('.');
+        let ends = rest.chars().next().is_none_or(|c| !is_username_char(c));
+        starts && ends
+    })
 }
 
 /// One WebSocket connection and the Listener nodes it feeds, keyed by module id.
 struct Hub {
     client: Resource<MattermostClient>,
     bot_user_id: String,
+    bot_username: String,
     subscribers: Mutex<BTreeMap<String, Subscriber>>,
     /// Set once the connection task has returned.
     ended: AtomicBool,
 }
 
 impl Hub {
-    fn new(client: Resource<MattermostClient>, bot_user_id: String) -> Self {
+    fn new(client: Resource<MattermostClient>, bot_user_id: String, bot_username: String) -> Self {
         Self {
             client,
             bot_user_id,
+            bot_username,
             subscribers: Mutex::new(BTreeMap::new()),
             ended: AtomicBool::new(false),
         }
@@ -708,18 +773,14 @@ async fn handle_ws_message(hub: &Hub, text: &str) {
         return;
     }
 
-    // Apply each node's channel filter
+    let channel_type = data.get("channel_type").and_then(|v| v.as_str());
+    let addressed = Addressed::of(&post, channel_type, &hub.bot_username);
     let targets: Vec<(String, ModularAgent)> = hub
         .subscribers
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, subscriber)| {
-            subscriber
-                .channel_filter
-                .as_ref()
-                .is_none_or(|filter| post.channel_id == *filter)
-        })
+        .filter(|(_, subscriber)| subscriber.wants(&post.channel_id, addressed))
         .map(|(module_id, subscriber)| (module_id.clone(), subscriber.ma.clone()))
         .collect();
     if targets.is_empty() {
@@ -732,7 +793,7 @@ async fn handle_ws_message(hub: &Hub, text: &str) {
     #[cfg(not(feature = "image"))]
     let image: Option<PhotonImage> = None;
 
-    let Some(output) = post_to_listener_output(&post, image) else {
+    let Some(output) = post_to_listener_output(&post, addressed, image) else {
         return;
     };
     for (module_id, ma) in targets {
@@ -790,6 +851,7 @@ fn download_first_image_sync(
 
 fn post_to_listener_output(
     post: &MattermostPost,
+    addressed: Addressed,
     #[allow(unused_variables)] image: Option<PhotonImage>,
 ) -> Option<Value> {
     let text = post.message.clone();
@@ -817,6 +879,8 @@ fn post_to_listener_output(
         if let Some(root_id) = root_id {
             obj.insert("root_id".into(), Value::string(root_id));
         }
+        obj.insert("mentioned".into(), Value::boolean(addressed.mentioned));
+        obj.insert("direct".into(), Value::boolean(addressed.direct));
         Some(Value::object(obj))
     }
 
@@ -833,6 +897,8 @@ fn post_to_listener_output(
         if let Some(root_id) = root_id {
             obj.insert("root_id".into(), Value::string(root_id));
         }
+        obj.insert("mentioned".into(), Value::boolean(addressed.mentioned));
+        obj.insert("direct".into(), Value::boolean(addressed.direct));
         Some(Value::object(obj))
     }
 }
@@ -928,6 +994,7 @@ mod tests {
         let subscriber = Subscriber {
             ma: ma.clone(),
             channel_filter: None,
+            all: false,
         };
         let key = (server.to_string(), "token".to_string());
         subscribe(ma, key, module_id.to_string(), subscriber, || async {
@@ -939,7 +1006,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
             opened.lock().unwrap().push(shutdown_rx);
             Ok(HubEntry {
-                hub: Arc::new(Hub::new(client, "bot".to_string())),
+                hub: Arc::new(Hub::new(client, "bot-id".to_string(), "bot".to_string())),
                 _shutdown_tx: shutdown_tx,
             })
         })
@@ -1021,7 +1088,8 @@ mod tests {
             file_ids: Vec::new(),
             metadata: None,
         };
-        let Some(Value::Object(obj)) = post_to_listener_output(&post, None) else {
+        let Some(Value::Object(obj)) = post_to_listener_output(&post, Addressed::default(), None)
+        else {
             return None;
         };
         obj.get("thread").and_then(|v| v.as_str()).map(String::from)
@@ -1045,7 +1113,9 @@ mod tests {
             file_ids: Vec::new(),
             metadata: None,
         };
-        let Some(Value::Object(mut obj)) = post_to_listener_output(&post, None) else {
+        let Some(Value::Object(mut obj)) =
+            post_to_listener_output(&post, Addressed::default(), None)
+        else {
             panic!("the Listener emits an object");
         };
         let mut reply = Message::assistant(String::new());
@@ -1089,5 +1159,36 @@ mod tests {
         assert!(outgoing.body.is_none());
         assert_eq!(outgoing.channel.as_deref(), Some("c"));
         assert_eq!(outgoing.thread, None);
+    }
+
+    #[test]
+    fn a_mention_is_the_username_on_its_own() {
+        assert!(mentions_username("@bot hi", "bot"));
+        assert!(mentions_username("hi @Bot.", "bot"));
+        assert!(mentions_username("hi @bot, there", "bot"));
+        assert!(!mentions_username("@botx hi", "bot"));
+        assert!(!mentions_username("@bot.x hi", "bot"));
+        assert!(!mentions_username("mail a@bot", "bot"));
+        assert!(!mentions_username("@all hi", "bot"));
+        assert!(!mentions_username("@channel hi", "bot"));
+    }
+
+    #[test]
+    fn a_node_takes_only_addressed_posts_unless_it_takes_all() {
+        let ma = ModularAgent::new();
+        let subscriber = |all| Subscriber {
+            ma: ma.clone(),
+            channel_filter: None,
+            all,
+        };
+        let not_addressed = Addressed::default();
+        let direct = Addressed {
+            mentioned: false,
+            direct: true,
+        };
+
+        assert!(!subscriber(false).wants("channel", not_addressed));
+        assert!(subscriber(false).wants("channel", direct));
+        assert!(subscriber(true).wants("channel", not_addressed));
     }
 }
